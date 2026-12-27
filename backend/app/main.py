@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
 import importlib.util
 from pathlib import Path
+from urllib.parse import urlsplit
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI
+from mcp.server.transport_security import TransportSecuritySettings
 from sqlalchemy import text
 from sqlmodel import SQLModel
 
@@ -25,10 +27,30 @@ from .services.memory import store_lifespan
 
 SEED_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "seed_db.py"
 
+_mcp_parts = urlsplit(settings.mcp_server_url)
+_allowed_mcp_hosts = [
+    h
+    for h in dict.fromkeys(
+        [
+            "127.0.0.1:*",
+            "localhost:*",
+            "[::1]:*",
+            _mcp_parts.netloc,
+            f"{_mcp_parts.hostname}:*" if _mcp_parts.hostname else "",
+        ]
+    )
+    if h
+]
+
 mcp_app = mcp.streamable_http_app(
     streamable_http_path="/",
     json_response=True,
     stateless_http=True,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=_allowed_mcp_hosts,
+        allowed_origins=settings.allowed_origins,
+    ),
 )
 
 
