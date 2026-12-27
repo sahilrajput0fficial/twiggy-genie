@@ -545,6 +545,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ]);
       setGeniePendingAction(null);
       setGenieLoading(true);
+      let hadError = false;
       try {
         await api.resumeChatStream(
           {
@@ -552,12 +553,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             decision,
             message: message?.trim() || null,
           },
-          (event, data) => applyGenieStreamEvent(assistantId, event, data),
+          (event, data) => {
+            if (event === "error") hadError = true;
+            applyGenieStreamEvent(assistantId, event, data);
+          },
         );
-        showToast(
-          decision === "approve" ? "Action approved" : "Action rejected",
-          decision === "approve" ? "success" : "default",
-        );
+        if (!hadError) {
+          showToast(
+            decision === "approve" ? "Action approved" : "Action rejected",
+            decision === "approve" ? "success" : "default",
+          );
+        }
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : "Could not resume action";

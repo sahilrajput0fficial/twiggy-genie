@@ -334,11 +334,15 @@ export function GeniePanel({
                   {msg.role === "assistant" ? (
                     msg.content ? (
                       <ChatMarkdown content={msg.content} />
-                    ) : (
+                    ) : genieLoading && msg.id === lastMessage?.id ? (
                       <span className="inline-flex items-center gap-2 text-sm-ui text-[var(--ink-muted)]">
                         <TwiggyMascot state="thinking" size={28} />
                         Thinking...
                       </span>
+                    ) : (
+                      <p className="text-sm-ui text-[var(--ink-muted)]">
+                        No response received. Check your orders or try again.
+                      </p>
                     )
                   ) : (
                     <p className="whitespace-pre-wrap">{msg.content}</p>

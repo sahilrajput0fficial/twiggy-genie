@@ -471,6 +471,7 @@ async def _stream_agent(
     yield {"event": "meta", "data": {"thread_id": thread_id}}
 
     full_reply_parts: list[str] = []
+    last_ai_text = ""
     args_by_id: dict[str, dict[str, Any]] = {}
     trace: list[ToolCallTrace] = []
     pending_cid = incoming_cid
@@ -517,6 +518,10 @@ async def _stream_agent(
                     for tc in getattr(msg, "tool_calls", None) or []:
                         if isinstance(tc, dict) and tc.get("id"):
                             args_by_id[tc["id"]] = tc.get("args") or {}
+                    if isinstance(msg, AIMessage):
+                        text = _chunk_text(msg.content).strip()
+                        if text:
+                            last_ai_text = text
                     if not isinstance(msg, ToolMessage):
                         continue
                     name = msg.name or "unknown"
@@ -552,7 +557,15 @@ async def _stream_agent(
     if interrupted_action is not None:
         return
 
-    full_reply = "".join(full_reply_parts).strip()
+    full_reply = "".join(full_reply_parts).strip() or last_ai_text
+    if not full_reply:
+        order_call = next((tc for tc in reversed(trace) if tc.name == "place_order"), None)
+        if order_call is not None:
+            full_reply = (
+                "Order could not be placed. Please check the details and try again."
+                if order_call.blocked
+                else "Your order has been placed! You can track it in your Orders page."
+            )
     dish_ids = list(dict.fromkeys(_DISH_ID_RE.findall(full_reply)))
     response = GenieResponse(
         thread_id=thread_id,
