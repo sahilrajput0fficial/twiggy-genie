@@ -1,0 +1,9 @@
+.venv
+.env
+eval_results.json
+evals_err
+tests
+__pycache__
+**/__pycache__
+**/*.pyc
+*.md

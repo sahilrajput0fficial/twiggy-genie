@@ -1,3 +1,5 @@
+# Build from backend/ (or with Root Directory = backend on Render/Railway):
+#   docker build -t twiggy-backend backend
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -5,15 +7,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PORT=8000
 
-WORKDIR /app/backend
+WORKDIR /app
 
-COPY backend/requirements.txt ./requirements.txt
+COPY requirements.txt ./requirements.txt
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-
-COPY backend/app ./app
-COPY backend/scripts ./scripts
-COPY backend/datasets ./datasets
+COPY app ./app
+COPY scripts ./scripts
+COPY datasets ./datasets
 
 EXPOSE 8000
 
