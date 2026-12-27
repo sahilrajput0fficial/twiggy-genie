@@ -57,7 +57,7 @@ mcp = MCPServer(
     name="twiggy mcp server",
     instructions=(
         "Twiggy commerce MCP server. Authenticate every request with "
-        "`Authorization: Bearer <jwt>` obtained from POST /auth/login or POST /eval/token "
+        "`Authorization: Bearer <jwt>` obtained from POST /api/auth/login or POST /api/eval/token "
         "(OAuth Dynamic Client Registration is not supported)."
     ),
     debug=IS_DEV,

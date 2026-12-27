@@ -196,7 +196,7 @@ def run_single_intent(
             token_res = _request_with_retry(
                 client,
                 "POST",
-                f"{base}/eval/token",
+                f"{base}/api/eval/token",
                 json=profile,
             )
             token = token_res.json()["token"]

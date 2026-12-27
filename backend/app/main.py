@@ -3,7 +3,7 @@ import importlib.util
 from pathlib import Path
 from urllib.parse import urlsplit
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from mcp.server.transport_security import TransportSecuritySettings
 from sqlalchemy import text
 from sqlmodel import SQLModel
@@ -111,15 +111,23 @@ app.add_middleware(
 )
 
 
-app.include_router(auth_router)
-if settings.environment == "dev":
-    app.include_router(eval_router)
-app.include_router(restaurants_router)
-app.include_router(search_router)
-app.include_router(cart_router)
-app.include_router(orders_router)
-app.include_router(chat_router)
-app.include_router(memory_router)
+api_router = APIRouter(prefix="/api")
+api_router.include_router(auth_router)
+api_router.include_router(eval_router)
+api_router.include_router(restaurants_router)
+api_router.include_router(search_router)
+api_router.include_router(cart_router)
+api_router.include_router(orders_router)
+api_router.include_router(chat_router)
+api_router.include_router(memory_router)
+
+
+@api_router.get("/health")
+def api_health():
+    return {"ok": True}
+
+
+app.include_router(api_router)
 app.mount("/mcp", mcp_app)
 
 
