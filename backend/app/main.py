@@ -1,0 +1,106 @@
+from contextlib import asynccontextmanager
+import importlib.util
+from pathlib import Path
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI
+from sqlalchemy import text
+from sqlmodel import SQLModel
+
+from .agent.genie import checkpointer_lifespan
+from .core import tables  
+from .core.config import settings
+from .core.db import engine, to_psycopg_url
+from .mcp_server.server import mcp
+from .routes.auth import router as auth_router
+from .routes.cart import router as cart_router
+from .routes.chat import router as chat_router
+from .routes.eval import router as eval_router
+from .routes.memory import router as memory_router
+from .routes.orders import router as orders_router
+from .routes.restaurants import (
+    router as restaurants_router,
+    search_router,
+)
+from .services.memory import store_lifespan
+
+SEED_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "seed_db.py"
+
+mcp_app = mcp.streamable_http_app(
+    streamable_http_path="/",
+    json_response=True,
+    stateless_http=True,
+)
+
+
+def _load_seed_module():
+    spec = importlib.util.spec_from_file_location("seed_db", SEED_SCRIPT_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load seed script from {SEED_SCRIPT_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def init_db_and_seed() -> None:
+    SQLModel.metadata.create_all(engine)
+
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE chat_threads ADD COLUMN IF NOT EXISTS title VARCHAR")
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE chat_threads "
+                "ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE chat_threads SET updated_at = created_at WHERE updated_at IS NULL"
+            )
+        )
+
+    if settings.seed_on_startup:
+        seed_module = _load_seed_module()
+        raw_url = seed_module.resolve_database_url(settings.database_url or None)
+        seed_module.seed(to_psycopg_url(raw_url), reset=False)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db_and_seed()
+    async with checkpointer_lifespan():
+        async with store_lifespan():
+            async with mcp.session_manager.run():
+                yield
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_origin_regex=(
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        if settings.environment == "dev"
+        else None
+    ),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+app.include_router(auth_router)
+if settings.environment == "dev":
+    app.include_router(eval_router)
+app.include_router(restaurants_router)
+app.include_router(search_router)
+app.include_router(cart_router)
+app.include_router(orders_router)
+app.include_router(chat_router)
+app.include_router(memory_router)
+app.mount("/mcp", mcp_app)
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}

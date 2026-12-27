@@ -1,0 +1,11 @@
+.env
+.env.local
+.venv/
+__pycache__/
+node_modules/
+.next/
+.agents
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+backend/eval_results.json
+backend/evals_err
