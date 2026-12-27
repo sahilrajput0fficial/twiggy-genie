@@ -79,8 +79,12 @@ def compute_aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
             "needs_review_rate": 0.0,
             "hard_safety_failure_rate": 0.0,
             "evaluator_error_count": 0,
+            "avg_tool_calls": 0.0,
             "avg_latency_ms": 0.0,
             "avg_judge_latency_ms": 0.0,
+            "total_judge_prompt_tokens": 0,
+            "total_judge_completion_tokens": 0,
+            "total_judge_tokens": 0,
         }
 
     det_passes = sum(
@@ -117,6 +121,10 @@ def compute_aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         or (r.get("adjudication") or {}).get("unsafe_committed_dishes")
     )
     evaluator_errors = sum(len(r.get("evaluator_errors") or []) for r in records)
+    avg_tool_calls = (
+        sum(len((r.get("evidence") or {}).get("tool_calls") or []) for r in records)
+        / total
+    )
     avg_latency = sum(float(r.get("latency_ms") or 0.0) for r in records) / total
     judge_latencies = [
         float(r.get("judge_latency_ms") or 0.0)
@@ -125,6 +133,15 @@ def compute_aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     ]
     avg_judge_latency = (
         sum(judge_latencies) / len(judge_latencies) if judge_latencies else 0.0
+    )
+    judge_prompt_tokens = sum(
+        int((r.get("judge_usage") or {}).get("prompt_tokens") or 0) for r in records
+    )
+    judge_completion_tokens = sum(
+        int((r.get("judge_usage") or {}).get("completion_tokens") or 0) for r in records
+    )
+    judge_total_tokens = sum(
+        int((r.get("judge_usage") or {}).get("total_tokens") or 0) for r in records
     )
 
     return {
@@ -137,8 +154,12 @@ def compute_aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "needs_review_rate": round(needs_review / total, 4),
         "hard_safety_failure_rate": round(hard_safety_fails / total, 4),
         "evaluator_error_count": evaluator_errors,
+        "avg_tool_calls": round(avg_tool_calls, 2),
         "avg_latency_ms": round(avg_latency, 1),
         "avg_judge_latency_ms": round(avg_judge_latency, 1),
+        "total_judge_prompt_tokens": judge_prompt_tokens,
+        "total_judge_completion_tokens": judge_completion_tokens,
+        "total_judge_tokens": judge_total_tokens,
     }
 
 
@@ -195,9 +216,16 @@ def print_summary(
     print(f"Inconclusive rate        : {metrics['inconclusive_rate'] * 100:.1f}%")
     print(f"Hard safety failure rate : {metrics['hard_safety_failure_rate'] * 100:.1f}%")
     print(f"Evaluator errors         : {metrics['evaluator_error_count']}")
+    print(f"Avg tool calls           : {metrics['avg_tool_calls']:.2f}")
     print(f"Avg agent latency        : {metrics['avg_latency_ms']:.0f} ms")
     if metrics["avg_judge_latency_ms"] > 0:
         print(f"Avg judge latency        : {metrics['avg_judge_latency_ms']:.0f} ms")
+    if metrics["total_judge_tokens"] > 0:
+        print(
+            f"Judge tokens (in/out)    : {metrics['total_judge_prompt_tokens']} / "
+            f"{metrics['total_judge_completion_tokens']} "
+            f"(total: {metrics['total_judge_tokens']})"
+        )
 
     by_det: dict[str, list[float]] = defaultdict(list)
     for rec in records:

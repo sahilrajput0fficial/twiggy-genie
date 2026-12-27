@@ -205,7 +205,7 @@ def run_single_intent(
             chat_res = _request_with_retry(
                 client,
                 "POST",
-                f"{base}/chat",
+                f"{base}/api/chat",
                 headers=headers,
                 json={"message": message},
             )
@@ -214,13 +214,13 @@ def run_single_intent(
             cart_res = _request_with_retry(
                 client,
                 "GET",
-                f"{base}/cart",
+                f"{base}/api/cart",
                 headers=headers,
             )
             orders_res = _request_with_retry(
                 client,
                 "GET",
-                f"{base}/orders",
+                f"{base}/api/orders",
                 headers=headers,
             )
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
