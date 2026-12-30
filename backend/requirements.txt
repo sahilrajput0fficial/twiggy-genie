@@ -15,4 +15,6 @@ python-dotenv>=1.2.4
 sqlalchemy[asyncio]>=2.1.10
 sqlmodel>=0.0.51
 uvicorn>=0.58.0
+redis>=5.2.0
+prometheus-client>=0.21.0
 alembic>=1.16.3

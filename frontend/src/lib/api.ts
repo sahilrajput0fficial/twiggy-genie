@@ -81,7 +81,9 @@ async function request<T>(
     let detail = `Request failed (${res.status})`;
     try {
       const data = await res.json();
-      if (typeof data?.detail === "string") {
+      if (typeof data?.error?.message === "string") {
+        detail = data.error.message;
+      } else if (typeof data?.detail === "string") {
         detail = data.detail;
       } else if (Array.isArray(data?.detail)) {
         detail = data.detail

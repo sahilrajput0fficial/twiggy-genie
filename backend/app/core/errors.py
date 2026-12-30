@@ -19,6 +19,7 @@ def _error_response(
     status_code: int,
     code: str,
     message: str,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     request_id = request_id_ctx.get() or "-"
     return JSONResponse(
@@ -30,7 +31,7 @@ def _error_response(
                 "request_id": request_id,
             }
         },
-        headers={"X-Request-ID": request_id},
+        headers={"X-Request-ID": request_id , **(headers or {})},
     )
 
 
@@ -47,6 +48,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=exc.status_code,
             code=f"http_{exc.status_code}",
             message=message,
+            headers = exc.headers or {}
         )
 
     @app.exception_handler(RequestValidationError)

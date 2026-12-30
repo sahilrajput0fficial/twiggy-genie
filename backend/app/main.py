@@ -16,6 +16,11 @@ from .core.config import settings
 from .core.db import engine, to_psycopg_url
 from .core.errors import register_exception_handlers
 from .core.logging import configure_logging, request_id_ctx
+from .core.metrics import (
+    HTTP_REQUEST_DURATION,
+    HTTP_REQUESTS_TOTAL,
+    metrics_response,
+)
 from .mcp_server.server import mcp
 from .routes.auth import router as auth_router
 from .routes.cart import router as cart_router
@@ -101,8 +106,22 @@ async def request_context_middleware(request: Request, call_next):
     start = time.perf_counter()
     try:
         response = await call_next(request)
-        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        duration_s = time.perf_counter() - start
+        duration_ms = round(duration_s * 1000, 2)
         response.headers["X-Request-ID"] = req_id
+
+        # Use the matched route template (e.g. /api/orders/{order_id}) to keep
+        # Prometheus label cardinality bounded instead of raw IDs.
+        route = request.scope.get("route")
+        path_label = route.path if route is not None else "unmatched"
+        if path_label != "/metrics":
+            HTTP_REQUESTS_TOTAL.labels(
+                request.method,
+                path_label,
+                str(response.status_code),
+            ).inc()
+            HTTP_REQUEST_DURATION.labels(request.method, path_label).observe(duration_s)
+
         http_logger.info(
             "http_request",
             extra={
@@ -154,3 +173,8 @@ app.mount("/mcp", mcp_app)
 @app.get("/health")
 def health():
     return {"ok": True}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    return metrics_response()

@@ -6,6 +6,8 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     database_url: str = ""
+    redis_url: str = ""
+    cache_ttl_seconds: int = 60
     secret_key: str = ""
     environment: Literal["dev", "prod"] = "prod"
     seed_on_startup: bool | None = None

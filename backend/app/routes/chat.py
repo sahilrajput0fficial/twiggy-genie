@@ -1,7 +1,7 @@
 """Chat endpoints exposing the Twiggy Genie agent with human-in-the-loop resume."""
 
 from __future__ import annotations
-
+from app.core.rate_limit import rate_limiter
 import json
 import logging
 
@@ -314,7 +314,7 @@ def delete_thread(
     return {"ok": True, "id": thread_id}
 
 
-@router.post("", response_model=GenieResponse)
+@router.post("", response_model=GenieResponse , dependencies=[Depends(rate_limiter(bucket="chat", max_req=20, window_sec=60))])
 async def chat(
     body: ChatRequest,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
@@ -360,7 +360,7 @@ async def chat(
         ) from exc
 
 
-@router.post("/resume", response_model=GenieResponse)
+@router.post("/resume", response_model=GenieResponse , dependencies=[Depends(rate_limiter(bucket="chat", max_req=20, window_sec=60))])
 async def resume(
     body: ResumeRequest,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
@@ -452,7 +452,7 @@ def _sse_response(events, *, thread_id: str | None = None) -> StreamingResponse:
     )
 
 
-@router.post("/stream")
+@router.post("/stream" , dependencies=[Depends(rate_limiter(bucket="chat", max_req=20, window_sec=60))])
 async def chat_stream(
     body: ChatRequest,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
@@ -478,7 +478,7 @@ async def chat_stream(
     return _sse_response(events, thread_id=thread_id)
 
 
-@router.post("/resume/stream")
+@router.post("/resume/stream", dependencies=[Depends(rate_limiter(bucket="chat", max_req=20, window_sec=60))])
 async def resume_stream(
     body: ResumeRequest,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),

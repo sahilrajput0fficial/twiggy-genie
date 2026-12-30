@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import Session, select
-
+from app.core.rate_limit import rate_limiter
 from app.core.security import create_token, hash_password, verify_password
 from app.schemas.auth import Login, Profile, Signup
 from app.services.auth import current_user
@@ -10,7 +10,7 @@ from app.core.tables import User
 router = APIRouter(tags=["auth"])
 
 
-@router.post("/auth/signup", status_code=status.HTTP_201_CREATED)
+@router.post("/auth/signup", status_code=status.HTTP_201_CREATED , dependencies=[Depends(rate_limiter(bucket="auth", max_req=10 , window_sec=60))])
 def signup(body: Signup, session: Session = Depends(get_db)):
     email = body.email.strip().lower()
     existing = session.exec(select(User).where(User.email == email)).first()
@@ -32,7 +32,7 @@ def signup(body: Signup, session: Session = Depends(get_db)):
     return {"token": create_token(user.id)}
 
 
-@router.post("/auth/login")
+@router.post("/auth/login"  , dependencies=[Depends(rate_limiter(bucket="auth", max_req=10 , window_sec=60))])
 def login(body: Login, session: Session = Depends(get_db)):
     email = body.email.strip().lower()
     user = session.exec(select(User).where(User.email == email)).first()

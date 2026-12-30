@@ -92,7 +92,13 @@ def test_concurrent_place_order_allows_only_one_winner() -> None:
         )
         cart = Cart(id=cart_id, user_id=user_id, restaurant_id=rest_id)
         cart_item = CartItem(cart_id=cart_id, dish_id=dish_id, quantity=1)
-        session.add_all([user, rest, dish, cart, cart_item])
+        # Flush parent rows before child rows: SQLAlchemy only auto-orders
+        # INSERTs for ORM relationship() links, not raw foreign-key ID strings.
+        session.add_all([user, rest])
+        session.flush()
+        session.add_all([dish, cart])
+        session.flush()
+        session.add(cart_item)
         session.commit()
 
         cart_view = get_cart_view(session, user)
