@@ -1,17 +1,21 @@
 from contextlib import asynccontextmanager
 import importlib.util
+import logging
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Request
 from mcp.server.transport_security import TransportSecuritySettings
-from sqlalchemy import text
 from sqlmodel import SQLModel
 
 from .agent.genie import checkpointer_lifespan
 from .core import tables  
 from .core.config import settings
 from .core.db import engine, to_psycopg_url
+from .core.errors import register_exception_handlers
+from .core.logging import configure_logging, request_id_ctx
 from .mcp_server.server import mcp
 from .routes.auth import router as auth_router
 from .routes.cart import router as cart_router
@@ -64,23 +68,10 @@ def _load_seed_module():
 
 
 def init_db_and_seed() -> None:
-    SQLModel.metadata.create_all(engine)
-
-    with engine.begin() as conn:
-        conn.execute(
-            text("ALTER TABLE chat_threads ADD COLUMN IF NOT EXISTS title VARCHAR")
-        )
-        conn.execute(
-            text(
-                "ALTER TABLE chat_threads "
-                "ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()"
-            )
-        )
-        conn.execute(
-            text(
-                "UPDATE chat_threads SET updated_at = created_at WHERE updated_at IS NULL"
-            )
-        )
+    # Schema changes are managed via Alembic (`alembic upgrade head`).
+    # Keep create_all only as a zero-friction fallback in local dev.
+    if settings.environment == "dev":
+        SQLModel.metadata.create_all(engine)
 
     if settings.seed_on_startup:
         seed_module = _load_seed_module()
@@ -96,7 +87,36 @@ async def lifespan(app: FastAPI):
             async with mcp.session_manager.run():
                 yield
 
+configure_logging()
+http_logger = logging.getLogger("twiggy.http")
+
 app = FastAPI(lifespan=lifespan)
+register_exception_handlers(app)
+
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID") or uuid4().hex[:12]
+    token = request_id_ctx.set(req_id)
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        response.headers["X-Request-ID"] = req_id
+        http_logger.info(
+            "http_request",
+            extra={
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+            },
+        )
+        return response
+    finally:
+        request_id_ctx.reset(token)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,

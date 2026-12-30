@@ -1,5 +1,7 @@
 from __future__ import annotations
 from datetime import timedelta, timezone
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.core.tables import (
@@ -136,58 +138,85 @@ def place_order(
     user: User,
     confirmation_id: str,
 ) -> OrderResponse:
-    confirmation = session.get(Confirmation, confirmation_id)
-    if confirmation is None or confirmation.user_id != user.id:
-        raise LookupError(f"Confirmation '{confirmation_id}' not found")
+    ts = now()
 
-    if confirmation.used_at is not None:
-        raise OrderConflictError("Confirmation has already been used")
+    # Atomically claim the confirmation in a single UPDATE so concurrent
+    # requests cannot both pass the "used_at IS NULL" check (ACID Isolation).
+    # We claim before validating the cart so a losing concurrent request sees
+    # "already used" (409) instead of "cart is empty" (400) after the winner
+    # clears the cart.
+    claimed = session.execute(
+        update(Confirmation)
+        .where(
+            Confirmation.id == confirmation_id,
+            Confirmation.user_id == user.id,
+            Confirmation.used_at.is_(None),
+            Confirmation.expires_at >= ts,
+        )
+        .values(used_at=ts)
+        .returning(Confirmation.id, Confirmation.cart_hash)
+    ).first()
 
-    if _as_utc(confirmation.expires_at) < now():
+    if claimed is None:
+        # Failure path only: inspect why the atomic UPDATE matched 0 rows.
+        existing = session.get(Confirmation, confirmation_id)
+        if existing is None or existing.user_id != user.id:
+            raise LookupError(f"Confirmation '{confirmation_id}' not found")
+        if existing.used_at is not None:
+            raise OrderConflictError("Confirmation has already been used")
         raise ValueError("Confirmation has expired; please preview your order again")
 
-    cart_view, restaurant = _validate_cart_for_checkout(session, user)
-    if cart_view.cart_hash != confirmation.cart_hash:
-        raise OrderConflictError(
-            "Cart changed after preview; please preview your order again"
-        )
+    claimed_id, claimed_cart_hash = claimed
 
-    confirmation.used_at = now()
-    session.add(confirmation)
-
-    order = Order(
-        user_id=user.id,
-        restaurant_id=restaurant.id,
-        confirmation_id=confirmation.id,
-        status="PLACED",
-        total=float(cart_view.subtotal),
-        eta_minutes=cart_view.eta_minutes or DEFAULT_ETA_MINUTES,
-    )
-    session.add(order)
-    session.flush()
-
-    for item in cart_view.items:
-        session.add(
-            OrderItem(
-                order_id=order.id,
-                dish_id=item.dish_id,
-                name=item.name,
-                price=float(item.price),
-                quantity=item.quantity,
+    try:
+        cart_view, restaurant = _validate_cart_for_checkout(session, user)
+        if cart_view.cart_hash != claimed_cart_hash:
+            raise OrderConflictError(
+                "Cart changed after preview; please preview your order again"
             )
+
+        order = Order(
+            user_id=user.id,
+            restaurant_id=restaurant.id,
+            confirmation_id=claimed_id,
+            status="PLACED",
+            total=float(cart_view.subtotal),
+            eta_minutes=cart_view.eta_minutes or DEFAULT_ETA_MINUTES,
         )
+        session.add(order)
+        session.flush()
 
-    # Clear cart atomically in the same transaction as order creation
-    cart = session.exec(select(Cart).where(Cart.user_id == user.id)).first()
-    if cart is not None:
-        for ci in session.exec(
-            select(CartItem).where(CartItem.cart_id == cart.id)
-        ).all():
-            session.delete(ci)
-        cart.restaurant_id = None
-        session.add(cart)
+        for item in cart_view.items:
+            session.add(
+                OrderItem(
+                    order_id=order.id,
+                    dish_id=item.dish_id,
+                    name=item.name,
+                    price=float(item.price),
+                    quantity=item.quantity,
+                )
+            )
 
-    session.commit()
+        # Clear cart atomically in the same transaction as order creation
+        cart = session.exec(select(Cart).where(Cart.user_id == user.id)).first()
+        if cart is not None:
+            for ci in session.exec(
+                select(CartItem).where(CartItem.cart_id == cart.id)
+            ).all():
+                session.delete(ci)
+            cart.restaurant_id = None
+            session.add(cart)
+
+        session.commit()
+    except IntegrityError as exc:
+        # Defense in depth: UNIQUE(orders.confirmation_id) safety net.
+        session.rollback()
+        raise OrderConflictError("Confirmation has already been used") from exc
+    except Exception:
+        # Roll back so the confirmation is never burned if validation or writes fail.
+        session.rollback()
+        raise
+
     session.refresh(order)
     return _build_order_response(session, order)
 

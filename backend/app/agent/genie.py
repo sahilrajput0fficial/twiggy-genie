@@ -14,13 +14,12 @@ from langchain.agents.middleware import (
     HumanInTheLoopMiddleware,
     ModelCallLimitMiddleware,
     PIIMiddleware,
-    SummarizationMiddleware,
     ToolCallLimitMiddleware,
 )
 from langchain.agents.middleware.human_in_the_loop import InterruptOnConfig
 from langchain.agents.structured_output import ToolStrategy
 from langchain.mcp import MCPAdapter
-from langchain.messages import AIMessageChunk, ToolMessage
+from langchain.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -152,73 +151,6 @@ def _config(user: User, thread_id: str) -> dict[str, Any]:
         "configurable": {"thread_id": f"{user.id}:{thread_id}"},
     }
 
-def _payload(msg: ToolMessage) -> Any:
-    data = (msg.artifact or {}).get("structured_content")
-    if data is not None:
-        return data
-    try:
-        return json.loads(msg.text)
-    except ValueError:
-        return msg.text
-
-
-
-def _confirmation_id(data: Any) -> str | None:
-    if isinstance(data, dict) and isinstance(data.get("result"), dict):
-        data = data["result"]
-    cid = data.get("confirmation_id") if isinstance(data, dict) else None
-    return cid if isinstance(cid, str) else None
-
-from langchain.messages import AIMessage
-def _collect_trace(
-    messages: list[Any], pending_cid: str | None
-) -> tuple[list[ToolCallTrace], str | None, bool]:
-    start = max((i for i, m in enumerate(messages) if m.type == "human"), default=0)
-    turn = messages[start:]
-    args = {tc["id"]: tc["args"] for m in turn if isinstance(m, AIMessage) for tc in m.tool_calls}
-
-    trace: list[ToolCallTrace] = []
-    previewed = False
-    for msg in turn:
-        if not isinstance(msg, ToolMessage) or msg.name == "AgentOutput":
-            continue
-        data = _payload(msg)
-        failed = msg.status == "error"
-        cid = _confirmation_id(data)
-        if not failed and msg.name == "preview_order" and cid:
-            pending_cid, previewed = cid, True
-        elif not failed and msg.name == "place_order":
-            pending_cid = None
-        preview = data if isinstance(data, str) else json.dumps(data, default=str)
-        trace.append(
-            ToolCallTrace(
-                name=msg.name or "unknown",
-                args=args.get(msg.tool_call_id, {}),
-                result_preview=preview[:400],
-                blocked=failed,
-            )
-        )
-    return trace, pending_cid, previewed
-
-
-def _pending_action(result: dict[str, Any]) -> PendingAction | None:
-    interrupts = result.get("__interrupt__")
-    if not interrupts:
-        return None
-    request = (interrupts[0].value.get("action_requests") or [{}])[0]
-    return PendingAction(
-        tool_name=request.get("name", "place_order"),
-        args=request.get("args") or {},
-        description=request.get("description") or "Please approve or reject this action.",
-    )
-
-
-
-
-
-
-
-
 def _extract_confirmation_id(msg: ToolMessage) -> str | None:
     data: Any = None
     if msg.artifact is not None:
@@ -239,8 +171,15 @@ def _collect_trace(
     messages: list[Any],
     incoming_cid: str | None,
 ) -> tuple[list[ToolCallTrace], str | None, bool]:
+    # Only trace tool calls belonging to the latest user turn.
+    start = max(
+        (i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"),
+        default=0,
+    )
+    turn = messages[start:]
+
     args_by_id: dict[str, dict[str, Any]] = {}
-    for msg in messages:
+    for msg in turn:
         for tc in getattr(msg, "tool_calls", None) or []:
             if isinstance(tc, dict) and tc.get("id"):
                 args_by_id[tc["id"]] = tc.get("args") or {}
@@ -249,8 +188,8 @@ def _collect_trace(
     pending_cid = incoming_cid
     previewed_this_turn = False
 
-    for msg in messages:
-        if not isinstance(msg, ToolMessage):
+    for msg in turn:
+        if not isinstance(msg, ToolMessage) or msg.name == "AgentOutput":
             continue
         name = msg.name or "unknown"
         if msg.artifact is not None and "structured_content" in msg.artifact:
