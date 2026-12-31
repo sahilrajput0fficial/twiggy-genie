@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 from sqlalchemy import func, text
 from sqlmodel import Session, select
+
+logger = logging.getLogger("twiggy.search")
 
 from app.core.tables import Dish, Restaurant, User
 from app.schemas.restaurants import (
@@ -597,6 +600,7 @@ def hybrid_search_dishes(
         fuzzy_stmt = _apply_dish_pre_filters(fuzzy_stmt, **filter_kwargs)
         fuzzy_ids = list(session.exec(fuzzy_stmt).all())
     except Exception:
+        logger.warning("Fuzzy pg_trgm leg failed for query=%r", cleaned_query, exc_info=True)
         session.rollback()
 
     # Leg 3: Semantic Vector SQL (pgvector cosine distance via HNSW index)
@@ -618,7 +622,17 @@ def hybrid_search_dishes(
             vec_stmt = _apply_dish_pre_filters(vec_stmt, **filter_kwargs)
             vector_ids = list(session.exec(vec_stmt).all())
         except Exception:
+            logger.warning("Vector pgvector leg failed for query=%r", cleaned_query, exc_info=True)
             session.rollback()
+
+    logger.info(
+        "hybrid_search query=%r exact=%d fuzzy=%d vector=%d vec_ok=%s",
+        cleaned_query,
+        len(exact_ids),
+        len(fuzzy_ids),
+        len(vector_ids),
+        query_vec is not None,
+    )
 
     # Re-rank all three legs with weighted Reciprocal Rank Fusion
     fused = reciprocal_rank_fusion(
