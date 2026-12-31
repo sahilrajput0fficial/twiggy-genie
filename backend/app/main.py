@@ -114,7 +114,7 @@ async def request_context_middleware(request: Request, call_next):
         # Prometheus label cardinality bounded instead of raw IDs.
         route = request.scope.get("route")
         path_label = route.path if route is not None else "unmatched"
-        if path_label != "/metrics":
+        if path_label not in ("/metrics", "/api/metrics"):
             HTTP_REQUESTS_TOTAL.labels(
                 request.method,
                 path_label,
@@ -164,6 +164,11 @@ api_router.include_router(memory_router)
 @api_router.get("/health")
 def api_health():
     return {"ok": True}
+
+
+@api_router.get("/metrics", include_in_schema=False)
+def api_metrics():
+    return metrics_response()
 
 
 app.include_router(api_router)

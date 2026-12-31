@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    embedding_api_key: str = ""
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dim: int = 1024
+    embedding_cache_ttl_seconds: int = 86400
     llm_model: str = "llama-3.3-70b-versatile"
 
     model_config = {

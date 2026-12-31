@@ -19,6 +19,7 @@ from app.schemas.restaurants import (
 )
 from app.services.search import (
     get_menu,
+    hybrid_search_dishes,
     search_dishes,
     search_restaurants,
     unified_search,
@@ -104,12 +105,30 @@ def list_dishes(
     exclude_allergens: list[str] | None = Query(default=None),
     open_only: bool = True,
     safe_only: bool = False,
+    mode: str = Query(default="hybrid", pattern="^(keyword|hybrid)$"),
     sort_by: str = Query(default="rating", pattern="^(rating|eta|price)$"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     user: User | None = Depends(optional_user),
     session: Session = Depends(get_db),
 ) -> DishSearchResponse:
+    if mode == "hybrid" and query and query.strip():
+        return hybrid_search_dishes(
+            session,
+            user=user,
+            city=city,
+            cuisine=cuisine,
+            query=query,
+            diet=diet,
+            jain_only=jain_only,
+            max_spice=max_spice,
+            max_price=max_price,
+            exclude_allergens=exclude_allergens,
+            open_only=open_only,
+            safe_only=safe_only,
+            limit=limit,
+            offset=offset,
+        )
     return search_dishes(
         session,
         user=user,
