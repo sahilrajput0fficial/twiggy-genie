@@ -389,23 +389,41 @@ def unified_search(
         limit=restaurant_limit,
         offset=restaurant_offset,
     )
-    dishes = search_dishes(
-        session,
-        user=user,
-        city=city,
-        cuisine=cuisine,
-        query=query or None,
-        diet=diet,
-        jain_only=jain_only,
-        max_spice=max_spice,
-        max_price=max_price,
-        exclude_allergens=exclude_allergens,
-        open_only=open_only,
-        safe_only=safe_only,
-        sort_by=dish_sort,
-        limit=dish_limit,
-        offset=dish_offset,
-    )
+    if query and query.strip():
+        dishes = hybrid_search_dishes(
+            session,
+            user=user,
+            city=city,
+            cuisine=cuisine,
+            query=query,
+            diet=diet,
+            jain_only=jain_only,
+            max_spice=max_spice,
+            max_price=max_price,
+            exclude_allergens=exclude_allergens,
+            open_only=open_only,
+            safe_only=safe_only,
+            limit=dish_limit,
+            offset=dish_offset,
+        )
+    else:
+        dishes = search_dishes(
+            session,
+            user=user,
+            city=city,
+            cuisine=cuisine,
+            query=None,
+            diet=diet,
+            jain_only=jain_only,
+            max_spice=max_spice,
+            max_price=max_price,
+            exclude_allergens=exclude_allergens,
+            open_only=open_only,
+            safe_only=safe_only,
+            sort_by=dish_sort,
+            limit=dish_limit,
+            offset=dish_offset,
+        )
     return UnifiedSearchResponse(
         query=query,
         restaurants=restaurants,
