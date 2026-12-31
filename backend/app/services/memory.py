@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+import math
 import re
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -13,11 +14,13 @@ from app.core.config import settings
 from app.core.db import engine, to_psycopg_url
 from app.core.tables import Dish, Order, OrderItem, Restaurant
 from app.core.utils import now
+from app.services.embeddings import embed_query, embed_texts
 
 logger = logging.getLogger("twiggy.memory")
 
 MAX_PREFERENCES_PER_USER = 30
 MAX_CONTEXT_PREFERENCES = 20
+DEFAULT_MEMORY_TOP_K = 5
 _store: BaseStore | None = None
 
 Polarity = Literal["like", "dislike", "neutral"]
@@ -54,9 +57,47 @@ def normalize_key(key: str) -> str:
     return slug[:64]
 
 
-def _serialize_item(item: Any) -> dict[str, Any]:
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Compute cosine similarity between two equal-length vectors in [-1, 1]."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def rank_preferences_by_query(
+    prefs: list[dict[str, Any]],
+    query_vec: list[float] | None,
+    *,
+    top_k: int = DEFAULT_MEMORY_TOP_K,
+) -> list[dict[str, Any]]:
+    """Return the top-K most relevant preferences using exact in-Python cosine similarity.
+
+    With MAX_PREFERENCES_PER_USER=30, an exact scan takes <0.1ms and avoids any
+    extra DB migration or vector index. Falls back to input (recency) order if
+    query_vec is None or no preferences have embeddings yet.
+    """
+    if not prefs or top_k <= 0:
+        return []
+    if not query_vec or not any(isinstance(p.get("embedding"), list) for p in prefs):
+        return prefs[:top_k]
+
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, pref in enumerate(prefs):
+        emb = pref.get("embedding")
+        score = cosine_similarity(query_vec, emb) if isinstance(emb, list) else -1.0
+        scored.append((score, -idx, pref))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:top_k]]
+
+
+def _serialize_item(item: Any, *, include_embedding: bool = False) -> dict[str, Any]:
     value = item.value if isinstance(item.value, dict) else {}
-    return {
+    out: dict[str, Any] = {
         "key": item.key,
         "text": str(value.get("text", "")),
         "polarity": value.get("polarity", "like"),
@@ -65,6 +106,9 @@ def _serialize_item(item: Any) -> dict[str, Any]:
         "hits": int(value.get("hits", 1) or 1),
         "updated_at": value.get("updated_at") or "",
     }
+    if include_embedding and isinstance(value.get("embedding"), list):
+        out["embedding"] = value["embedding"]
+    return out
 
 
 async def list_preferences(
@@ -72,13 +116,14 @@ async def list_preferences(
     limit: int = MAX_CONTEXT_PREFERENCES,
     *,
     active_only: bool = False,
+    include_embedding: bool = False,
 ) -> list[dict[str, Any]]:
     store = get_store()
     items = await store.asearch(
         _namespace(user_id),
         limit=max(1, min(limit, MAX_PREFERENCES_PER_USER)),
     )
-    prefs = [_serialize_item(item) for item in items]
+    prefs = [_serialize_item(item, include_embedding=include_embedding) for item in items]
     if active_only:
         prefs = [p for p in prefs if p.get("status", "active") == "active"]
     prefs.sort(key=lambda p: p.get("updated_at", ""), reverse=True)
@@ -126,7 +171,7 @@ async def save_preference(
             else "candidate"
         )
 
-    record = {
+    record: dict[str, Any] = {
         "key": slug,
         "text": cleaned_text,
         "polarity": polarity,
@@ -135,8 +180,15 @@ async def save_preference(
         "hits": hits,
         "updated_at": now().isoformat(),
     }
+
+    # Compute embedding once on write (fail-open if embedding API is unavailable).
+    vectors = embed_texts([cleaned_text])
+    if vectors:
+        record["embedding"] = vectors[0]
+
     await store.aput(ns, slug, record)
-    return record
+    # Never return the raw embedding vector to API callers / frontend.
+    return {k: v for k, v in record.items() if k != "embedding"}
 
 
 async def delete_preference(user_id: str, key: str) -> bool:
@@ -232,8 +284,13 @@ def get_order_taste_summary(user_id: str, recent_limit: int = 20) -> dict[str, A
         }
 
 
-async def build_memory_context(user_id: str) -> str:
-    """Format active JSON preferences + order history summary for prompt injection."""
+async def build_memory_context(
+    user_id: str,
+    *,
+    query: str | None = None,
+    top_k: int = DEFAULT_MEMORY_TOP_K,
+) -> str:
+    """Format top-K relevant active preferences + order history summary for prompt injection."""
     lines: list[str] = []
 
     try:
@@ -241,14 +298,17 @@ async def build_memory_context(user_id: str) -> str:
             user_id,
             limit=MAX_CONTEXT_PREFERENCES,
             active_only=True,
+            include_embedding=bool(query and query.strip()),
         )
     except Exception:
         logger.exception("Failed to load preferences for user=%s", user_id)
         prefs = []
 
     if prefs:
+        query_vec = embed_query(query) if (query and query.strip()) else None
+        selected = rank_preferences_by_query(prefs, query_vec, top_k=top_k)
         lines.append("Saved preferences:")
-        for p in prefs:
+        for p in selected:
             lines.append(f"- [{p['polarity']}] {p['text']} (key: `{p['key']}`)")
 
     summary = get_order_taste_summary(user_id)

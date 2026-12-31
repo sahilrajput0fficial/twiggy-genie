@@ -100,6 +100,7 @@ async def _open_agent(
     *,
     structured: bool = True,
     provider_override: str | None = None,
+    memory_query: str | None = None,
 ):
     if provider_override is not None:
         model, active_provider = build_provider_llm(provider_override), provider_override
@@ -111,7 +112,7 @@ async def _open_agent(
         headers={"Authorization": f"Bearer {token}"},
     )
     async with MCPAdapter(transport) as adapter:
-        memory_context = await memory.build_memory_context(user.id)
+        memory_context = await memory.build_memory_context(user.id, query=memory_query)
         agent_kwargs: dict[str, Any] = {
             "model": model,
             "tools": await adapter.list_tools(),
@@ -184,6 +185,8 @@ async def _invoke_with_fallback(
     pending_cid: str | None,
     build_payload,
     config: dict[str, Any],
+    *,
+    memory_query: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Run agent.ainvoke with circuit-breaker tracking and one fallback attempt."""
     tried: set[str] = set()
@@ -199,6 +202,7 @@ async def _invoke_with_fallback(
             user_token,
             pending_cid,
             provider_override=provider_override,
+            memory_query=memory_query,
         ) as (agent, active_provider):
             tried.add(active_provider)
             try:
@@ -242,7 +246,12 @@ async def run_genie(
         return {"messages": messages}
 
     result, provider = await _invoke_with_fallback(
-        user, user_token, pending_confirmation_id, _build_payload, config
+        user,
+        user_token,
+        pending_confirmation_id,
+        _build_payload,
+        config,
+        memory_query=message,
     )
     return to_response(tid, result, pending_confirmation_id, user=user, provider=provider)
 
@@ -409,7 +418,11 @@ async def stream_genie(
     tid = thread_id or uid()
     config = _config(user, tid)
     async with _open_agent(
-        user, user_token, pending_confirmation_id, structured=False
+        user,
+        user_token,
+        pending_confirmation_id,
+        structured=False,
+        memory_query=message,
     ) as (agent, active_provider):
         try:
             state = await agent.aget_state(config)

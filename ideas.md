@@ -54,9 +54,9 @@
   - Fused rankings with weighted **Reciprocal Rank Fusion (RRF)**, followed by **hard deterministic post-filters** for diet, Jain, allergens, open status, and budget.
   - Benchmarked with `scripts/benchmark_search.py` (50 labeled queries incl. Hinglish/slang & adversarial safety): **Hit@5 `22.0% → 88.0%` (4.0×)**, **MRR `0.220 → 0.823` (3.7×)**, **0% safety leaks**!
 
-- [ ] **Semantic Long-Term Memory + Auto-Extraction**
-  - Upgrade `backend/app/services/memory.py` so `AsyncPostgresStore` retrieves only *relevant* preferences per query using vector similarity (instead of dumping all 30 into every prompt).
-  - Add an async background preference-extraction job after completed chat turns/orders with confidence scores, deduplication, and user-facing confirm/forget controls.
+- [x] **Semantic Long-Term Memory + Auto-Extraction**
+  - Upgraded `backend/app/services/memory.py` with cached preference embeddings + exact in-Python cosine similarity top-K retrieval (`top_k=5`), stripping vectors from API responses, with graceful recency fallback.
+  - Added `backend/app/services/memory_extractor.py` running via FastAPI `BackgroundTasks` on `/chat` and `/chat/stream` using the cheap summary model to save implicit taste signals as `status="candidate"` (`confirmed=False`).
 
 - [ ] **LLM Reliability, Routing & Cost Management**
   - [x] **Provider fallback & circuit breaker**: Refactored into `backend/app/agent/llm_factory.py` + `backend/app/core/llm_resilience.py` (`CLOSED/OPEN/HALF_OPEN`, 3-failure threshold, 30s cooldown, immediate failover, retry on fallback, unit tested).

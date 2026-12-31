@@ -5,7 +5,7 @@ from app.core.rate_limit import rate_limiter
 import json
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import desc, func
@@ -33,6 +33,7 @@ from app.core.db import engine
 from app.core.security import decode_token
 from app.core.tables import ChatMessageRecord, ChatThread, User
 from app.core.utils import now, uid
+from app.services.memory_extractor import extract_and_save_preferences
 
 logger = logging.getLogger("twiggy.chat")
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -317,6 +318,7 @@ def delete_thread(
 @router.post("", response_model=GenieResponse , dependencies=[Depends(rate_limiter(bucket="chat", max_req=20, window_sec=60))])
 async def chat(
     body: ChatRequest,
+    background_tasks: BackgroundTasks,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> GenieResponse:
     token = _require_token(credentials)
@@ -328,6 +330,7 @@ async def chat(
     )
     fallback_history = [] if is_new_thread else _load_thread_history(thread_id)
     _record_user_message(thread_id, body.message)
+    background_tasks.add_task(extract_and_save_preferences, user.id, body.message)
 
     try:
         res = await run_genie(
@@ -455,6 +458,7 @@ def _sse_response(events, *, thread_id: str | None = None) -> StreamingResponse:
 @router.post("/stream" , dependencies=[Depends(rate_limiter(bucket="chat", max_req=20, window_sec=60))])
 async def chat_stream(
     body: ChatRequest,
+    background_tasks: BackgroundTasks,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> StreamingResponse:
     token = _require_token(credentials)
@@ -466,6 +470,7 @@ async def chat_stream(
     )
     fallback_history = [] if is_new_thread else _load_thread_history(thread_id)
     _record_user_message(thread_id, body.message)
+    background_tasks.add_task(extract_and_save_preferences, user.id, body.message)
 
     events = stream_genie(
         user=user,
