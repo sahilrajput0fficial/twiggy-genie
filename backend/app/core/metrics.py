@@ -34,6 +34,33 @@ RATE_LIMIT_BLOCKED_TOTAL = Counter(
     labelnames=("bucket",),
 )
 
+# --- Applied AI / LLM Telemetry (low-cardinality labels only!) ----------------
+
+LLM_TTFT_SECONDS = Histogram(
+    "twiggy_llm_ttft_seconds",
+    "Time To First Token (TTFT) for streaming Genie responses in seconds",
+    labelnames=("provider",),
+    buckets=(0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0, 10.0),
+)
+
+LLM_TOKENS_TOTAL = Counter(
+    "twiggy_llm_tokens_total",
+    "Total LLM tokens consumed by Twiggy Genie",
+    labelnames=("provider", "type"),  # type: "prompt" | "completion"
+)
+
+LLM_COST_USD_TOTAL = Counter(
+    "twiggy_llm_cost_usd_total",
+    "Estimated cumulative LLM cost in USD",
+    labelnames=("provider",),
+)
+
+LLM_FALLBACKS_TOTAL = Counter(
+    "twiggy_llm_fallbacks_total",
+    "Number of times Genie fell back from one LLM provider to another",
+    labelnames=("from_provider", "to_provider"),
+)
+
 
 def metrics_response() -> Response:
     """Render all registered Prometheus metrics in text exposition format."""

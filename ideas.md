@@ -49,21 +49,20 @@
 
 ## Phase 2: Applied AI Engineering Upgrades
 
-- [ ] **Hybrid Semantic Search (`pgvector` + FTS/Trigram + RRF)**
-  - Upgrade `backend/app/services/search.py` from `ILIKE` substring matching.
-  - Add `pgvector` embeddings on `dishes` & `restaurants` + PostgreSQL Full-Text Search / `pg_trgm` for typos.
-  - Fuse rankings with **Reciprocal Rank Fusion (RRF)**, followed by **hard deterministic post-filters** for diet, Jain, allergens, open status, and budget.
-  - Benchmark **Recall@K / MRR / NDCG** against the `ILIKE` baseline.
+- [x] **Hybrid Semantic Search (`pgvector` + FTS/Trigram + RRF)**
+  - Upgraded `backend/app/services/search.py` from `ILIKE` substring matching to 3-signal hybrid search (Exact SQL + Fuzzy `pg_trgm` GIN + Semantic `pgvector` HNSW, `vector(1024)` via Alembic `0003`/`0004`).
+  - Fused rankings with weighted **Reciprocal Rank Fusion (RRF)**, followed by **hard deterministic post-filters** for diet, Jain, allergens, open status, and budget.
+  - Benchmarked with `scripts/benchmark_search.py` (50 labeled queries incl. Hinglish/slang & adversarial safety): **Hit@5 `22.0% → 88.0%` (4.0×)**, **MRR `0.220 → 0.823` (3.7×)**, **0% safety leaks**!
 
 - [ ] **Semantic Long-Term Memory + Auto-Extraction**
   - Upgrade `backend/app/services/memory.py` so `AsyncPostgresStore` retrieves only *relevant* preferences per query using vector similarity (instead of dumping all 30 into every prompt).
   - Add an async background preference-extraction job after completed chat turns/orders with confidence scores, deduplication, and user-facing confirm/forget controls.
 
 - [ ] **LLM Reliability, Routing & Cost Management**
-  - **Provider fallback & retry**: Exponential backoff with jitter on Groq `429`/timeout → automatic fallback to OpenRouter (plus a simple circuit breaker).
-  - **Tiered model routing**: Small/fast model for intent classification, summarization, and memory extraction; larger model only for complex multi-tool reasoning.
-  - **Context window management**: Wire up `SummarizationMiddleware` (already imported in `genie.py`) so long threads stay fast and within token budgets.
-  - **Token, latency & cost telemetry**: Persist prompt tokens, completion tokens, estimated USD cost, TTFT, and tool-call counts per turn.
+  - [x] **Provider fallback & circuit breaker**: Refactored into `backend/app/agent/llm_factory.py` + `backend/app/core/llm_resilience.py` (`CLOSED/OPEN/HALF_OPEN`, 3-failure threshold, 30s cooldown, immediate failover, retry on fallback, unit tested).
+  - [x] **Token, TTFT & cost telemetry**: Split `backend/app/agent/tracing.py`, added Prometheus `twiggy_llm_ttft_seconds`, `twiggy_llm_tokens_total`, `twiggy_llm_cost_usd_total`, and `twiggy_llm_fallbacks_total`.
+  - [ ] **Tiered model routing**: Small/fast model for intent classification, summarization, and memory extraction; larger model only for complex multi-tool reasoning.
+  - [x] **Context window management**: Wired up `SummarizationMiddleware` (`trigger=[("tokens", 4000), ("messages", 20)]`, `keep=("messages", 8)`) with food-specific `TWIGGY_SUMMARY_PROMPT` and dedicated `get_summary_model(fallback_model)` for tiered model routing.
 
 - [ ] **LLM Evaluation Suite as a CI Gate**
   - Expand `backend/scripts/run_eval.py` and `semantic_evaluator.py` into a versioned regression suite covering:
@@ -105,9 +104,11 @@
 
 | Metric | Baseline | Target | Achieved |
 | --- | --- | --- | --- |
-| Search Recall@5 (natural-language queries) | TBD | +25–40% vs `ILIKE` | TBD |
+| Search Hit@5 (50-query benchmark) | 22.0% (`ILIKE`) | +25–40% vs `ILIKE` | **88.0%** (`+66pp`, 4.0×) |
+| Search MRR (50-query benchmark) | 0.220 (`ILIKE`) | > 0.700 | **0.823** (3.7×) |
+| Search Exact / Typo / Semantic / Hinglish / Safety Hit@5 | 90% / 0% / 0% / 0% / 20% | > 70% | **100% / 90% / 100% / 70% / 80%** |
 | Browse/Menu API p95 latency | TBD | < 50ms (cached) | TBD |
-| Safety / Allergen leak rate (eval suite) | TBD | 0% | TBD |
+| Safety / Allergen leak rate (eval + search benchmark) | 0% | 0% | **0% (0 leaks)** |
 | Tool-call & HITL compliance rate | TBD | > 98% | TBD |
 | Concurrent double-order protection | Unprotected race | 100% clean `409` | TBD |
 | Avg LLM cost / turn | TBD | Tracked & reduced via routing | TBD |

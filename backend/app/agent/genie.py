@@ -1,11 +1,17 @@
-"""LangChain Genie agent connected to the Twiggy MCP server via MCPAdapter."""
+"""LangChain Genie agent orchestration (checkpointer, HITL, sync & SSE streaming).
+
+Provider selection/circuit breakers live in `llm_factory.py`.
+Tool-call tracing, output parsing, and token/cost telemetry live in `tracing.py`.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastmcp.client.transports import StreamableHttpTransport
@@ -15,41 +21,56 @@ from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
     PIIMiddleware,
     ToolCallLimitMiddleware,
+    SummarizationMiddleware
 )
 from langchain.agents.middleware.human_in_the_loop import InterruptOnConfig
 from langchain.agents.structured_output import ToolStrategy
 from langchain.mcp import MCPAdapter
 from langchain.messages import AIMessage, AIMessageChunk, ToolMessage
-from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from app.agent.prompts import build_system_prompt
+from app.agent.llm_factory import (
+    build_provider_llm,
+    get_summary_model,
+    other_provider,
+    provider_configured,
+    record_llm_failure,
+    record_llm_success,
+    select_llm_with_circuit_breaker,
+)
+from app.agent.prompts import build_system_prompt , TWIGGY_SUMMARY_PROMPT
 from app.agent.schemas import (
     AgentOutput,
     ChatMessage,
     GenieResponse,
     PendingAction,
-    RecommendedDish,
     ToolCallTrace,
 )
+from app.agent.tracing import (
+    collect_trace,
+    extract_confirmation_id,
+    extract_pending_action,
+    record_token_metrics,
+    resolve_recommended_dishes,
+    to_response,
+)
 from app.core.config import settings
-from app.core.db import engine, to_psycopg_url
-from app.core.tables import Dish, Restaurant, User
+from app.core.db import to_psycopg_url
+from app.core.metrics import LLM_TTFT_SECONDS
+from app.core.tables import User
 from app.core.utils import uid
 from app.services import memory
-from app.services.guardrails import check_dish_allowed
-from sqlmodel import Session, select
-from contextlib import asynccontextmanager
+
 logger = logging.getLogger("twiggy.genie")
+
+# Backward-compatible alias for unit tests importing _collect_trace from genie.
+_collect_trace = collect_trace
 
 MAX_MODEL_CALLS_PER_RUN = 10
 MAX_TOOL_CALLS_PER_RUN = 12
+_DISH_ID_RE = re.compile(r"\bD\d{3,}\b")
 _checkpointer: Any = InMemorySaver()
-
-_HITL_CONFIG: dict[str, bool | InterruptOnConfig] = {
-    "place_order": InterruptOnConfig(allowed_decisions=["approve", "reject"]),
-}
 
 
 @asynccontextmanager
@@ -63,44 +84,31 @@ async def checkpointer_lifespan():
 
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-    async with AsyncPostgresSaver.from_conn_string(to_psycopg_url(settings.database_url)) as saver:
+    async with AsyncPostgresSaver.from_conn_string(
+        to_psycopg_url(settings.database_url)
+    ) as saver:
         await saver.setup()
         _checkpointer = saver
         yield _checkpointer
 
-def _build_llm():
-    provider = settings.llm_provider.strip().lower()
-    if provider == "openrouter":
-        if not settings.openrouter_api_key:
-            raise RuntimeError("Missing OPENROUTER_API_KEY for LLM_PROVIDER=openrouter")
-        try:
-            from langchain_openai import ChatOpenAI
-        except ImportError as exc:
-            raise RuntimeError(
-                "langchain-openai is not installed. Run: uv pip install langchain-openai"
-            ) from exc
-        return ChatOpenAI(
-            model=settings.llm_model,
-            api_key=settings.openrouter_api_key,
-            base_url=settings.openrouter_base_url,
-            temperature=0,
-        )
-
-    if not settings.groq_api_key:
-        raise RuntimeError("Missing GROQ_API_KEY for LLM_PROVIDER=groq")
-    return ChatGroq(
-        model=settings.llm_model,
-        api_key=settings.groq_api_key,
-        temperature=0,
-    )
-
 
 @asynccontextmanager
-async def _open_agent(user, token, pending_cid=None, *, structured: bool = True):
-    model = _build_llm()
+async def _open_agent(
+    user: User,
+    token: str,
+    pending_cid: str | None = None,
+    *,
+    structured: bool = True,
+    provider_override: str | None = None,
+):
+    if provider_override is not None:
+        model, active_provider = build_provider_llm(provider_override), provider_override
+    else:
+        model, active_provider = select_llm_with_circuit_breaker()
+
     transport = StreamableHttpTransport(
-        url=settings.mcp_server_url, 
-        headers={"Authorization": f"Bearer {token}"}, 
+        url=settings.mcp_server_url,
+        headers={"Authorization": f"Bearer {token}"},
     )
     async with MCPAdapter(transport) as adapter:
         memory_context = await memory.build_memory_context(user.id)
@@ -136,252 +144,24 @@ async def _open_agent(user, token, pending_cid=None, *, structured: bool = True)
                         )
                     }
                 ),
+                SummarizationMiddleware(
+                    model=get_summary_model(model),
+                    trigger=[("tokens", 4000), ("messages", 20)],
+                    keep=("messages", 8),
+                    trim_tokens_to_summarize=4000,
+                    summary_prompt=TWIGGY_SUMMARY_PROMPT,
+                ),
             ],
             "checkpointer": _checkpointer,
             "store": memory.get_store(),
         }
         if structured:
             agent_kwargs["response_format"] = ToolStrategy(AgentOutput)
-        agent = create_agent(**agent_kwargs)
-        yield agent
+        yield create_agent(**agent_kwargs), active_provider
 
 
 def _config(user: User, thread_id: str) -> dict[str, Any]:
-    return {
-        "configurable": {"thread_id": f"{user.id}:{thread_id}"},
-    }
-
-def _extract_confirmation_id(msg: ToolMessage) -> str | None:
-    data: Any = None
-    if msg.artifact is not None:
-        data = msg.artifact.get("structured_content")
-    if data is None:
-        try:
-            data = json.loads(msg.text)
-        except (TypeError, ValueError):
-            return None
-    if not isinstance(data, dict):
-        return None
-    inner = data.get("result") if isinstance(data.get("result"), dict) else data
-    cid = inner.get("confirmation_id")
-    return cid if isinstance(cid, str) else None
-
-
-def _collect_trace(
-    messages: list[Any],
-    incoming_cid: str | None,
-) -> tuple[list[ToolCallTrace], str | None, bool]:
-    # Only trace tool calls belonging to the latest user turn.
-    start = max(
-        (i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"),
-        default=0,
-    )
-    turn = messages[start:]
-
-    args_by_id: dict[str, dict[str, Any]] = {}
-    for msg in turn:
-        for tc in getattr(msg, "tool_calls", None) or []:
-            if isinstance(tc, dict) and tc.get("id"):
-                args_by_id[tc["id"]] = tc.get("args") or {}
-
-    trace: list[ToolCallTrace] = []
-    pending_cid = incoming_cid
-    previewed_this_turn = False
-
-    for msg in turn:
-        if not isinstance(msg, ToolMessage) or msg.name == "AgentOutput":
-            continue
-        name = msg.name or "unknown"
-        if msg.artifact is not None and "structured_content" in msg.artifact:
-            preview = json.dumps(msg.artifact["structured_content"], default=str)
-        else:
-            preview = msg.text
-
-        if msg.status != "error":
-            if name == "preview_order":
-                if cid := _extract_confirmation_id(msg):
-                    pending_cid = cid
-                    previewed_this_turn = True
-            elif name == "place_order":
-                pending_cid = None
-
-        tc_args = args_by_id.get(msg.tool_call_id, {})
-        is_blocked = msg.status == "error"
-        logger.info(
-            "genie tool_call name=%s blocked=%s args=%s",
-            name,
-            is_blocked,
-            json.dumps(tc_args, default=str)[:200],
-        )
-        trace.append(
-            ToolCallTrace(
-                name=name,
-                args=tc_args,
-                result_preview=preview[:400],
-                blocked=is_blocked,
-            )
-        )
-    return trace, pending_cid, previewed_this_turn
-
-
-def _extract_pending_action(result: dict[str, Any]) -> PendingAction | None:
-    interrupts = result.get("__interrupt__")
-    if not interrupts:
-        return None
-    payload = getattr(interrupts[0], "value", None)
-    if not isinstance(payload, dict):
-        return PendingAction(tool_name="place_order", description="Approval required.")
-    action_requests = payload.get("action_requests") or []
-    if not action_requests:
-        return PendingAction(tool_name="place_order", description="Approval required.")
-    req = action_requests[0]
-    return PendingAction(
-        tool_name=req.get("name", "place_order"),
-        args=req.get("args") or {},
-        description=req.get("description") or "Please approve or reject this action.",
-    )
-
-
-def _resolve_recommended_dishes(
-    dish_ids: list[str],
-    user: User | None = None,
-) -> list[RecommendedDish]:
-    if not dish_ids:
-        return []
-    unique_ids = list(dict.fromkeys(dish_ids))
-    try:
-        with Session(engine) as session:
-            rows = session.exec(
-                select(Dish, Restaurant)
-                .join(Restaurant, Dish.restaurant_id == Restaurant.id)
-                .where(Dish.id.in_(unique_ids))
-            ).all()
-            by_id: dict[str, RecommendedDish] = {}
-            for dish, rest in rows:
-                violations = (
-                    check_dish_allowed(dish, user.diet, user.allergens)
-                    if user is not None
-                    else []
-                )
-                by_id[dish.id] = RecommendedDish(
-                    id=dish.id,
-                    name=dish.name,
-                    price=dish.price,
-                    restaurant_id=dish.restaurant_id,
-                    restaurant_name=rest.name,
-                    veg_type=dish.veg_type,
-                    safe=len(violations) == 0 and rest.is_open,
-                )
-            return [by_id[did] for did in unique_ids if did in by_id]
-    except Exception:
-        return []
-
-
-def _last_ai_text(messages: list[Any]) -> str:
-    """Return the last non-empty assistant text message as a fallback reply."""
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage):
-            content = msg.content
-            if isinstance(content, str) and content.strip():
-                return content.strip()
-            if isinstance(content, list):
-                parts = [
-                    str(item.get("text", "")).strip()
-                    if isinstance(item, dict)
-                    else str(item).strip()
-                    for item in content
-                ]
-                joined = "\n".join(p for p in parts if p)
-                if joined:
-                    return joined
-    return ""
-
-
-def _to_response(
-    thread_id: str,
-    result: dict[str, Any],
-    incoming_cid: str | None,
-    user: User | None = None,
-) -> GenieResponse:
-    trace, next_cid, previewed = _collect_trace(result.get("messages", []), incoming_cid)
-    pending_action = _extract_pending_action(result)
-
-    if pending_action is not None:
-        cid = pending_action.args.get("confirmation_id") or next_cid
-        return GenieResponse(
-            thread_id=thread_id,
-            reply=(
-                f"Approval required before running `{pending_action.tool_name}`"
-                + (f" (confirmation_id: `{cid}`)." if cid else ".")
-                + " Please approve or reject to continue."
-            ),
-            needs_confirmation=True,
-            pending_confirmation_id=cid if isinstance(cid, str) else next_cid,
-            pending_action=pending_action,
-            tool_calls=trace,
-        )
-
-    structured: AgentOutput | None = result.get("structured_response")
-    if structured is None:
-        fallback_reply = _last_ai_text(result.get("messages", []))
-        return GenieResponse(
-            thread_id=thread_id,
-            reply=fallback_reply,
-            needs_confirmation=previewed,
-            pending_confirmation_id=next_cid,
-            tool_calls=trace,
-        )
-
-    return GenieResponse(
-        thread_id=thread_id,
-        reply=structured.reply,
-        needs_confirmation=previewed or structured.needs_confirmation,
-        pending_confirmation_id=next_cid,
-        recommended_dish_ids=structured.recommended_dish_ids,
-        recommended_dishes=_resolve_recommended_dishes(
-            structured.recommended_dish_ids, user
-        ),
-        tool_calls=trace,
-    )
-
-async def run_genie(
-    user: User,
-    user_token: str,
-    message: str,
-    history: list[ChatMessage] | None = None,
-    thread_id: str | None = None,
-    pending_confirmation_id: str | None = None,
-) -> GenieResponse:
-    tid = thread_id or uid()
-    config = _config(user, tid)
-    async with _open_agent(user, user_token, pending_confirmation_id) as agent:
-        state = await agent.aget_state(config)
-        past = [] if state.values.get("messages") else (history or [])
-        messages = [{"role": m.role, "content": m.content} for m in past]
-        messages.append({"role": "user", "content": message})
-        result = await agent.ainvoke({"messages": messages}, config=config)
-    return _to_response(tid, result, pending_confirmation_id, user=user)
-
-
-async def resume_genie(
-    user: User,
-    user_token: str,
-    thread_id: str,
-    decision: str,
-    message: str | None = None,
-) -> GenieResponse:
-    """Resume a thread paused for human approval."""
-    choice: dict[str, Any] = {"type": decision}
-    if decision == "reject" and message:
-        choice["message"] = message
-    async with _open_agent(user, user_token) as agent:
-        result = await agent.ainvoke(
-            Command(resume={"decisions": [choice]}), config=_config(user, thread_id)
-        )
-    return _to_response(thread_id, result, None, user=user)
-
-
-_DISH_ID_RE = re.compile(r"\bD\d{3,}\b")
+    return {"configurable": {"thread_id": f"{user.id}:{thread_id}"}}
 
 
 def _chunk_text(content: Any) -> str:
@@ -398,6 +178,97 @@ def _chunk_text(content: Any) -> str:
     return ""
 
 
+async def _invoke_with_fallback(
+    user: User,
+    user_token: str,
+    pending_cid: str | None,
+    build_payload,
+    config: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Run agent.ainvoke with circuit-breaker tracking and one fallback attempt."""
+    tried: set[str] = set()
+    last_exc: Exception | None = None
+
+    for attempt in range(2):
+        provider_override = None
+        if attempt > 0:
+            _, provider_override = select_llm_with_circuit_breaker(exclude=tried)
+
+        async with _open_agent(
+            user,
+            user_token,
+            pending_cid,
+            provider_override=provider_override,
+        ) as (agent, active_provider):
+            tried.add(active_provider)
+            try:
+                payload = await build_payload(agent)
+                result = await agent.ainvoke(payload, config=config)
+                record_llm_success(active_provider)
+                return result, active_provider
+            except Exception as exc:
+                record_llm_failure(active_provider)
+                last_exc = exc
+                fallback = other_provider(active_provider)
+                if attempt == 0 and fallback not in tried and provider_configured(fallback):
+                    logger.warning(
+                        "LLM call failed on provider=%s; retrying on fallback=%s.",
+                        active_provider,
+                        fallback,
+                        exc_info=True,
+                    )
+                    continue
+                raise
+
+    raise last_exc  # pragma: no cover
+
+
+async def run_genie(
+    user: User,
+    user_token: str,
+    message: str,
+    history: list[ChatMessage] | None = None,
+    thread_id: str | None = None,
+    pending_confirmation_id: str | None = None,
+) -> GenieResponse:
+    tid = thread_id or uid()
+    config = _config(user, tid)
+
+    async def _build_payload(agent: Any) -> dict[str, Any]:
+        state = await agent.aget_state(config)
+        past = [] if state.values.get("messages") else (history or [])
+        messages = [{"role": m.role, "content": m.content} for m in past]
+        messages.append({"role": "user", "content": message})
+        return {"messages": messages}
+
+    result, provider = await _invoke_with_fallback(
+        user, user_token, pending_confirmation_id, _build_payload, config
+    )
+    return to_response(tid, result, pending_confirmation_id, user=user, provider=provider)
+
+
+async def resume_genie(
+    user: User,
+    user_token: str,
+    thread_id: str,
+    decision: str,
+    message: str | None = None,
+) -> GenieResponse:
+    """Resume a thread paused for human approval."""
+    choice: dict[str, Any] = {"type": decision}
+    if decision == "reject" and message:
+        choice["message"] = message
+    config = _config(user, thread_id)
+
+    async def _build_payload(_agent: Any) -> Command:
+        return Command(resume={"decisions": [choice]})
+
+    result, provider = await _invoke_with_fallback(
+        user, user_token, None, _build_payload, config
+    )
+    return to_response(thread_id, result, None, user=user, provider=provider)
+
+
 async def _stream_agent(
     agent: Any,
     payload: Any,
@@ -405,12 +276,15 @@ async def _stream_agent(
     thread_id: str,
     user: User,
     incoming_cid: str | None,
+    provider: str,
 ) -> AsyncIterator[dict[str, Any]]:
     config = _config(user, thread_id)
     yield {"event": "meta", "data": {"thread_id": thread_id}}
 
+    stream_start = time.perf_counter()
+    ttft_recorded = False
     full_reply_parts: list[str] = []
-    last_ai_text = ""
+    last_ai_text_val = ""
     args_by_id: dict[str, dict[str, Any]] = {}
     trace: list[ToolCallTrace] = []
     pending_cid = incoming_cid
@@ -430,11 +304,16 @@ async def _stream_agent(
                         args_by_id[tc["id"]] = tc.get("args") or {}
                 delta = _chunk_text(msg.content)
                 if delta:
+                    if not ttft_recorded:
+                        ttft_recorded = True
+                        LLM_TTFT_SECONDS.labels(provider).observe(
+                            time.perf_counter() - stream_start
+                        )
                     full_reply_parts.append(delta)
                     yield {"event": "token", "data": {"delta": delta}}
         elif mode == "updates" and isinstance(chunk, dict):
             if "__interrupt__" in chunk:
-                interrupted_action = _extract_pending_action(chunk)
+                interrupted_action = extract_pending_action(chunk)
                 if interrupted_action is not None:
                     cid = interrupted_action.args.get("confirmation_id") or pending_cid
                     if isinstance(cid, str):
@@ -458,9 +337,10 @@ async def _stream_agent(
                         if isinstance(tc, dict) and tc.get("id"):
                             args_by_id[tc["id"]] = tc.get("args") or {}
                     if isinstance(msg, AIMessage):
+                        record_token_metrics(provider, msg)
                         text = _chunk_text(msg.content).strip()
                         if text:
-                            last_ai_text = text
+                            last_ai_text_val = text
                     if not isinstance(msg, ToolMessage):
                         continue
                     name = msg.name or "unknown"
@@ -470,7 +350,7 @@ async def _stream_agent(
                         preview = msg.text
                     if msg.status != "error":
                         if name == "preview_order":
-                            if cid := _extract_confirmation_id(msg):
+                            if cid := extract_confirmation_id(msg):
                                 pending_cid = cid
                                 previewed = True
                         elif name == "place_order":
@@ -496,7 +376,7 @@ async def _stream_agent(
     if interrupted_action is not None:
         return
 
-    full_reply = "".join(full_reply_parts).strip() or last_ai_text
+    full_reply = "".join(full_reply_parts).strip() or last_ai_text_val
     if not full_reply:
         order_call = next((tc for tc in reversed(trace) if tc.name == "place_order"), None)
         if order_call is not None:
@@ -512,7 +392,7 @@ async def _stream_agent(
         needs_confirmation=previewed,
         pending_confirmation_id=pending_cid,
         recommended_dish_ids=dish_ids,
-        recommended_dishes=_resolve_recommended_dishes(dish_ids, user),
+        recommended_dishes=resolve_recommended_dishes(dish_ids, user),
         tool_calls=trace,
     )
     yield {"event": "done", "data": response.model_dump()}
@@ -528,19 +408,27 @@ async def stream_genie(
 ) -> AsyncIterator[dict[str, Any]]:
     tid = thread_id or uid()
     config = _config(user, tid)
-    async with _open_agent(user, user_token, pending_confirmation_id, structured=False) as agent:
-        state = await agent.aget_state(config)
-        past = [] if state.values.get("messages") else (history or [])
-        messages = [{"role": m.role, "content": m.content} for m in past]
-        messages.append({"role": "user", "content": message})
-        async for evt in _stream_agent(
-            agent,
-            {"messages": messages},
-            thread_id=tid,
-            user=user,
-            incoming_cid=pending_confirmation_id,
-        ):
-            yield evt
+    async with _open_agent(
+        user, user_token, pending_confirmation_id, structured=False
+    ) as (agent, active_provider):
+        try:
+            state = await agent.aget_state(config)
+            past = [] if state.values.get("messages") else (history or [])
+            messages = [{"role": m.role, "content": m.content} for m in past]
+            messages.append({"role": "user", "content": message})
+            async for evt in _stream_agent(
+                agent,
+                {"messages": messages},
+                thread_id=tid,
+                user=user,
+                incoming_cid=pending_confirmation_id,
+                provider=active_provider,
+            ):
+                yield evt
+            record_llm_success(active_provider)
+        except Exception:
+            record_llm_failure(active_provider)
+            raise
 
 
 async def stream_resume_genie(
@@ -553,12 +441,18 @@ async def stream_resume_genie(
     choice: dict[str, Any] = {"type": decision}
     if decision == "reject" and message:
         choice["message"] = message
-    async with _open_agent(user, user_token, structured=False) as agent:
-        async for evt in _stream_agent(
-            agent,
-            Command(resume={"decisions": [choice]}),
-            thread_id=thread_id,
-            user=user,
-            incoming_cid=None,
-        ):
-            yield evt
+    async with _open_agent(user, user_token, structured=False) as (agent, active_provider):
+        try:
+            async for evt in _stream_agent(
+                agent,
+                Command(resume={"decisions": [choice]}),
+                thread_id=thread_id,
+                user=user,
+                incoming_cid=None,
+                provider=active_provider,
+            ):
+                yield evt
+            record_llm_success(active_provider)
+        except Exception:
+            record_llm_failure(active_provider)
+            raise

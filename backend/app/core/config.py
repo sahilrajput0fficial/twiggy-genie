@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     embedding_dim: int = 1024
     embedding_cache_ttl_seconds: int = 86400
     llm_model: str = "llama-3.3-70b-versatile"
+    summary_model : str = "openai/gpt-4o-mini"
 
     model_config = {
         "env_file": ".env",
