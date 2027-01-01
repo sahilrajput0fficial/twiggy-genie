@@ -17,27 +17,35 @@ flowchart LR
         EVAL["Automated Tests / Claude / MCP Client"]
     end
 
-    subgraph Backend["FastAPI Backend (backend/app/main.py)"]
-        REST["REST API (/api/*)\nauth, eval, restaurants, search,\ncart, orders, chat, memory"]
+    subgraph Backend["FastAPI Backend (backend/app/main.py — WEB_CONCURRENCY=4)"]
+        REST["REST API (/api/*)\nauth, eval, restaurants, search,\ncart, orders, chat, memory, metrics"]
         MCP["MCP Server (/mcp)\nStreamable HTTP + Bearer JWT\n(14 tools)"]
-        AGENT["Twiggy Genie Agent\nLangChain + MCPAdapter\nPII + Limit + HITL Middleware"]
-        GUARD["Services & Guardrails\ndiet/allergen filter, order cap,\ncart hashing, confirmation TTL"]
+        AGENT["Twiggy Genie Agent\ngenie.py + llm_factory.py + tracing.py\nPII + Summarization + HITL + Circuit Breaker"]
+        GUARD["Services & Guardrails\n3-signal Hybrid Search (RRF),\ndiet/allergen filter, NFKC sanitizer,\natomic conditional UPDATE"]
+        MW["Middleware\nJSON logging (request_id),\nRedis Cache-Aside, Lua Rate Limiter,\nPrometheus Metrics"]
     end
 
-    subgraph Infra["Persistence & LLMs"]
-        PG[("PostgreSQL\n10 app tables +\nLangGraph checkpoint & store")]
-        LLM["LLM Provider\nGroq / OpenRouter"]
+    subgraph Infra["Persistence, Cache, Observability & LLMs"]
+        PG[("PostgreSQL (pgvector + pg_trgm)\n10 app tables + Alembic (0001..0004) +\nLangGraph checkpoint & store")]
+        REDIS[("Redis 7\nCache-Aside + Lua Rate Limiter\n+ Query Embedding Cache (24h)")]
+        OBS["Prometheus (:9090)\n+ Grafana (:3000)\n8-panel Overview Dashboard"]
+        LLM["LLM & Embedding Providers\nGroq / OpenRouter / Cloudflare Workers AI\n(fallback + circuit breaker)"]
         LS["LangSmith\n(Optional tracing & evals)"]
     end
 
     UI --> API
-    API -- "HTTPS JSON / SSE\nAuthorization: Bearer JWT" --> REST
+    API -- "HTTPS JSON / SSE\nAuthorization: Bearer JWT" --> MW
+    MW --> REST
     EVAL -- "POST /api/eval/token" --> REST
     EVAL -- "MCP Streamable HTTP\nAuthorization: Bearer JWT" --> MCP
     REST --> GUARD
     REST --> AGENT
+    REST --> REDIS
+    MW --> REDIS
+    OBS -- "scrape /metrics (15s)" --> REST
     AGENT -- "StreamableHttpTransport\n(MCP_SERVER_URL + Bearer JWT)" --> MCP
     AGENT --> LLM
+    GUARD --> LLM
     AGENT -. "traces" .-> LS
     AGENT --> PG
     MCP --> GUARD
@@ -210,8 +218,15 @@ erDiagram
 | Decision | Choice | Why | Trade-off |
 | --- | --- | --- | --- |
 | **MCP deployment topology** | Mount `/mcp` inside the same FastAPI app (`stateless_http=True`, `json_response=True`) | Single deployable unit, shared DB engine/auth/services, and works in serverless environments without sticky sessions. | Agent calls `/mcp` over HTTP (`MCP_SERVER_URL`), adding a small loopback/network hop and requiring explicit `TransportSecuritySettings` `allowed_hosts` to avoid `421 Misdirected Request`. |
-| **Order safety** | Two-step `preview_order` → `place_order(confirmation_id)` + LangGraph `HumanInTheLoopMiddleware` | Protects against LLM hallucinations, prompt injection, stale carts (via `cart_hash` + `expires_at`), and replayed requests (`used_at` + unique FK). | Adds one extra round-trip and requires checkpointer persistence to resume after user approval. |
-| **Server-side guardrails** | Diet, Jain, allergen, open-status, and order-cap checks inside services (not just prompts) | Guarantees unsafe dishes and over-cap orders are blocked even if the LLM ignores system instructions. | Prompt/tool errors must be surfaced clearly so the model recovers gracefully instead of retrying endlessly (mitigated by `ToolCallLimitMiddleware`). |
+| **Order safety & concurrency** | Two-step `preview_order` → `place_order(confirmation_id)` + **atomic conditional `UPDATE confirmations SET used_at = :ts WHERE ... AND used_at IS NULL RETURNING ...`** + LangGraph HITL | Prevents LLM hallucinations, prompt injection, stale carts (`cart_hash` + TTL), and concurrent double-order race conditions (`409 Conflict`). | Adds one extra round-trip and requires checkpointer persistence to resume after user approval. |
+| **Multi-worker scaling & boot safety** | Parameterized `WEB_CONCURRENCY` (`4` in Compose, default `1`) + `pg_try_advisory_lock`-serialized startup with 15s bounded retry (`AsyncExitStack`) | Eliminates single-worker event-loop queuing (**9.1× faster** browse `p95`, **1.7–1.85×** stress RPS) and prevents `AccessExclusiveLock` DDL deadlocks when 4 workers boot simultaneously. | Multiplies RAM and DB connection pools (`workers × pool_size`); per-worker Prometheus counters require `PROMETHEUS_MULTIPROC_DIR` for unified multi-worker scrapes. |
+| **Caching & rate limiting** | Fail-open **Redis 7** Cache-Aside (safety-scoped SHA-256 keys: `diet`, sorted `allergens`, rounded `loc`) + atomic Lua fixed-window rate limiter (`INCR` + `EXPIRE`) | Offloads **99.0–99.4%** of browse traffic from Postgres and prevents brute-force/LLM-cost abuse consistently across stateless workers (`429` + `Retry-After`). | Adds Redis dependency; both fail open by design so a Redis outage never takes down ordering. |
+| **3-signal hybrid search** | Exact SQL + Fuzzy `pg_trgm` GIN + Semantic `pgvector` HNSW (`vector(1024)`) fused via weighted **RRF**, followed by **deterministic safety post-filters** | Lifted Hit@5 **`22.0% → 88.0%`** (4.0×) and MRR **`0.220 → 0.823`** (3.7×) on a 50-query benchmark (incl. Hinglish/typos) with **0 safety leaks**. | Embedding call adds network latency on cache miss (mitigated with 24h Redis vector caching). |
+| **LLM reliability & cost control** | 3-state `CircuitBreaker` (`CLOSED/OPEN/HALF_OPEN`) + provider fallback + `SummarizationMiddleware` (`TWIGGY_SUMMARY_PROMPT`) + Prometheus TTFT/tokens/cost metrics | Protects chat availability when a primary LLM provider degrades/429s and caps context-window growth on long threads. | Requires separate config for cheap summary model vs. primary reasoning model. |
+| **Server-side guardrails & injection defense** | Diet/Jain/allergen/order-cap checks in services + NFKC Unicode normalization, invisible-char stripping, and expanded injection regexes (`test_prompt_injection.py`) | Guarantees unsafe dishes and poisoned restaurant descriptions are blocked even if the LLM ignores system instructions. | Prompt/tool errors must be surfaced clearly so the model recovers gracefully instead of retrying endlessly (mitigated by `ToolCallLimitMiddleware`). |
+| **Cross-thread semantic memory** | LangGraph `AsyncPostgresStore` with cached embeddings + cosine top-K retrieval (`top_k=5`) + `BackgroundTasks` preference extraction (`status="candidate"`) | Personalizes replies without blowing up prompt tokens; never blocks SSE response latency. | Exact in-Python cosine scan works cleanly up to the 30-preference cap per user (no vector index needed for store). |
+| **Schema management** | **Alembic** migrations (`0001..0004`: search indexes, `pgvector`, `pg_trgm`, `vector(1024)` resize), excluding LangGraph-managed tables | Repeatable, versioned schema evolution tested in CI against `pgvector/pgvector:pg16`. | `create_all` remains only as a `dev`-mode fallback; `SEED_ON_STARTUP` defaults to `false` in `prod` and Compose. |
+| **Observability & error contracts** | Structured JSON logs (`ContextVar` `request_id`), pure `{ error: { code, message, request_id } }` envelope, Prometheus `/metrics`, provisioned Grafana dashboard | Low-cardinality p50/p95/p99 HTTP + LLM TTFT/cost/fallback visibility and consistent API error handling. | On Vercel serverless, in-memory Prometheus counters reset on cold starts; continuous scraping runs in Docker/VM deployments. |
 | **REST prefixing** | All REST routes under `/api`, `/mcp` at root, `/health` at both `/health` and `/api/health` | Matches the required evaluation contract (`POST /api/eval/token` + `/mcp`) and aligns Vite/Nginx proxies cleanly with production URLs. | Requires `VITE_API_BASE_URL` to include `/api`. |
 | **Test token endpoint** | `POST /api/eval/token` enabled in `prod` | Required by the automated evaluation harness to create fresh per-profile users and Bearer JWTs. | Publicly allows creating disposable test user accounts; acceptable for this demo/eval scope, though a production consumer app would gate it behind an API key or disable it. |
 | **Checkpointer by env** | `InMemorySaver` in `dev`, `AsyncPostgresSaver` in `prod` | Fast local iteration without extra setup; durable cross-instance HITL state in production. | Dev threads lose LangGraph checkpoint state on server restart (UI messages still load from `chat_messages`). |
