@@ -146,7 +146,7 @@ async def _open_agent(
                     }
                 ),
                 SummarizationMiddleware(
-                    model=get_summary_model(model),
+                    model=get_summary_model(provider="groq" , fallback_model=model),
                     trigger=[("tokens", 4000), ("messages", 20)],
                     keep=("messages", 8),
                     trim_tokens_to_summarize=4000,

@@ -99,13 +99,19 @@ def record_llm_failure(provider: str) -> None:
         BREAKERS[provider].record_failure()
 
 
-def get_summary_model(fallback_model: Any) -> Any:
+def get_summary_model(provider : str , fallback_model: Any) -> Any:
     """Return the dedicated cheap summarization model when configured, else fallback."""
-    if settings.summary_model and settings.openrouter_api_key:
+    if provider == "openrouter" and settings.summary_model and settings.openrouter_api_key:
         return ChatOpenAI(
             model=settings.summary_model,
             api_key=settings.openrouter_api_key,
             base_url=settings.openrouter_base_url,
+            temperature=0,
+        )
+    elif provider == "groq" and settings.groq_api_key and settings.summary_model:
+        return ChatGroq(
+            model=settings.groq_summary_model,
+            api_key=settings.groq_api_key,
             temperature=0,
         )
     return fallback_model
