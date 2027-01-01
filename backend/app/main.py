@@ -34,6 +34,7 @@ from .routes.restaurants import (
     router as restaurants_router,
     search_router,
 )
+from .routes.telemetry import router as telemetry_router
 from .services.memory import store_lifespan
 
 SEED_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "seed_db.py"
@@ -161,7 +162,7 @@ async def request_context_middleware(request: Request, call_next):
         # Prometheus label cardinality bounded instead of raw IDs.
         route = request.scope.get("route")
         path_label = route.path if route is not None else "unmatched"
-        if path_label not in ("/metrics", "/api/metrics"):
+        if path_label not in ("/metrics", "/api/metrics", "/api/telemetry/summary"):
             HTTP_REQUESTS_TOTAL.labels(
                 request.method,
                 path_label,
@@ -206,6 +207,7 @@ api_router.include_router(cart_router)
 api_router.include_router(orders_router)
 api_router.include_router(chat_router)
 api_router.include_router(memory_router)
+api_router.include_router(telemetry_router)
 
 
 @api_router.get("/health")

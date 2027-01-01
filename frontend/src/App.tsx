@@ -13,6 +13,7 @@ import { OrderDetailPage } from "./pages/OrderDetailPage";
 import { OrdersPage } from "./pages/OrdersPage";
 import { ProfilePage } from "./pages/ProfilePage";
 import { RestaurantPage } from "./pages/RestaurantPage";
+import { TelemetryPage } from "./pages/TelemetryPage";
 
 export default function App() {
   return (
@@ -27,6 +28,7 @@ export default function App() {
             <Route path="/orders" element={<OrdersPage />} />
             <Route path="/orders/:id" element={<OrderDetailPage />} />
             <Route path="/profile" element={<ProfilePage />} />
+            <Route path="/telemetry" element={<TelemetryPage />} />
           </Routes>
           <CartDrawer />
           <GenieDrawer />

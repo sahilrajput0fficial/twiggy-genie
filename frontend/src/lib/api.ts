@@ -117,6 +117,81 @@ function buildQuery(params: Record<string, unknown>): string {
   return qs ? `?${qs}` : "";
 }
 
+export interface TelemetrySummary {
+  generated_at: string;
+  workers_configured: number;
+  http: {
+    total_requests: number;
+    error_requests: number;
+    error_rate_pct: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+    top_routes: Array<{
+      method: string;
+      path: string;
+      requests: number;
+      errors: number;
+    }>;
+  };
+  cache: {
+    hits: number;
+    misses: number;
+    hit_rate_pct: number;
+    by_namespace: Record<string, { hits: number; misses: number }>;
+  };
+  rate_limit: {
+    blocked_total: number;
+    by_bucket: Record<string, number>;
+  };
+  llm: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+    cost_by_provider: Record<string, number>;
+    ttft_p50_ms: number;
+    ttft_p95_ms: number;
+    fallbacks_total: number;
+    fallbacks: Array<{
+      from_provider: string;
+      to_provider: string;
+      count: number;
+    }>;
+  };
+  benchmarks: {
+    eval_runs: Array<{
+      run: string;
+      intents: number;
+      final_pass_pct: number;
+      deterministic_pass_pct: number;
+      semantic_pass_pct: number;
+      safety_violations: number;
+      avg_tool_calls: number;
+      avg_latency_s: number;
+    }>;
+    search: {
+      queries: number;
+      baseline_hit_at_5: number;
+      hybrid_hit_at_5: number;
+      baseline_mrr: number;
+      hybrid_mrr: number;
+      safety_leaks: number;
+      categories: Array<{ name: string; baseline: number; hybrid: number }>;
+    };
+    k6: Array<{
+      name: string;
+      workers_1_rps: number;
+      workers_4_rps: number;
+      workers_1_p95_ms: number;
+      workers_4_p95_ms: number;
+      error_rate_pct: number;
+    }>;
+    prompt_injection_tests: { total: number; passed: number };
+    backend_pytest_tests: number;
+  };
+}
+
 export const api = {
   health: () => request<{ ok: boolean }>("/health"),
 
@@ -257,6 +332,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  getTelemetrySummary: () =>
+    request<TelemetrySummary>("/telemetry/summary"),
 
   chatStream: (
     payload: ChatRequest,
