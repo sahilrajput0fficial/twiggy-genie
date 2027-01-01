@@ -78,15 +78,20 @@ def rate_limiter(
     def _dependency(request : Request , response : Response):
         identifier = _client_identifier(request)
         allowed , remaining , retry_after = check_rate_limit(bucket= bucket , identifier=identifier , max_req= max_req , window_sec=window_sec)
-        response.headers["X-RateLimit-Limit"  ] = str(max_req)
-        response.headers["X-RateLimit-Remaining"] = str(remaining)
+        rl_headers = {
+            "X-RateLimit-Limit": str(max_req),
+            "X-RateLimit-Remaining": str(remaining),
+        }
+        request.state.rate_limit_headers = rl_headers
+        for k, v in rl_headers.items():
+            response.headers[k] = v
 
         if not allowed :
             RATE_LIMIT_BLOCKED_TOTAL.labels(bucket).inc()
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Rate limit exceeded. Try again in {retry_after} seconds.",
-                headers={"Retry-After": str(retry_after)},
+                headers={**rl_headers, "Retry-After": str(retry_after)},
             )
 
     return _dependency

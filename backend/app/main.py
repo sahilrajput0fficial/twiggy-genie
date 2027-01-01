@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 import importlib.util
 import logging
 import time
@@ -8,6 +9,7 @@ from uuid import uuid4
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import APIRouter, FastAPI, Request
 from mcp.server.transport_security import TransportSecuritySettings
+from sqlalchemy import text
 from sqlmodel import SQLModel
 
 from .agent.genie import checkpointer_lifespan
@@ -84,13 +86,56 @@ def init_db_and_seed() -> None:
         seed_module.seed(to_psycopg_url(raw_url), reset=False)
 
 
+_STARTUP_LOCK_ID = 8741239
+
+
+@asynccontextmanager
+async def _startup_advisory_lock(lock_id: int = _STARTUP_LOCK_ID, timeout_s: float = 15.0):
+    """Serialize startup DDL/setup across multi-worker boots with bounded retry."""
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+
+    acquired = False
+    deadline = time.monotonic() + timeout_s
+    with engine.connect() as conn:
+        while time.monotonic() < deadline:
+            acquired = bool(
+                conn.execute(
+                    text("SELECT pg_try_advisory_lock(:id)"), {"id": lock_id}
+                ).scalar()
+            )
+            conn.commit()
+            if acquired:
+                break
+            await asyncio.sleep(0.25)
+
+        if not acquired:
+            http_logger.warning(
+                "Startup advisory lock %s timed out after %.1fs; continuing without lock.",
+                lock_id,
+                timeout_s,
+            )
+
+        try:
+            yield
+        finally:
+            if acquired:
+                conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": lock_id})
+                conn.commit()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db_and_seed()
-    async with checkpointer_lifespan():
-        async with store_lifespan():
-            async with mcp.session_manager.run():
-                yield
+    async with AsyncExitStack() as stack:
+        # Hold advisory lock only while running DDL/setup so workers never deadlock
+        # on AccessExclusiveLock during simultaneous boot.
+        async with _startup_advisory_lock():
+            init_db_and_seed()
+            await stack.enter_async_context(checkpointer_lifespan())
+            await stack.enter_async_context(store_lifespan())
+            await stack.enter_async_context(mcp.session_manager.run())
+        yield
 
 configure_logging()
 http_logger = logging.getLogger("twiggy.http")
@@ -109,6 +154,8 @@ async def request_context_middleware(request: Request, call_next):
         duration_s = time.perf_counter() - start
         duration_ms = round(duration_s * 1000, 2)
         response.headers["X-Request-ID"] = req_id
+        for hk, hv in (getattr(request.state, "rate_limit_headers", None) or {}).items():
+            response.headers.setdefault(hk, hv)
 
         # Use the matched route template (e.g. /api/orders/{order_id}) to keep
         # Prometheus label cardinality bounded instead of raw IDs.

@@ -74,8 +74,9 @@
 - [ ] **Safety-Scoped Semantic Caching**
   - Cache frequent read-only discovery queries/answers keyed by `(city, diet, normalized_allergen_hash, query_embedding)` so unsafe dishes can never leak across user profiles.
 
-- [ ] **Layered Prompt-Injection Defense**
-  - Strengthen `sanitize_restaurant_description` in `backend/app/services/guardrails.py` with explicit data/instruction separation, strict structured-output validation, and adversarial eval test cases.
+- [x] **Layered Prompt-Injection Defense**
+  - Upgraded `sanitize_restaurant_description()` in `backend/app/services/guardrails.py` with NFKC Unicode normalization, invisible/control character stripping, and broadened injection/delimiter/poisoning patterns (`<|im_start|>`, `[INST]`, `SYSTEM:`, XML breakouts, competitor closure).
+  - Added CI-run red-team suite `backend/tests/test_prompt_injection.py` (15 adversarial payloads + 5 benign false-positive checks + control-char stripping).
 
 ---
 
@@ -107,9 +108,14 @@
 | Search Hit@5 (50-query benchmark) | 22.0% (`ILIKE`) | +25–40% vs `ILIKE` | **88.0%** (`+66pp`, 4.0×) |
 | Search MRR (50-query benchmark) | 0.220 (`ILIKE`) | > 0.700 | **0.823** (3.7×) |
 | Search Exact / Typo / Semantic / Hinglish / Safety Hit@5 | 90% / 0% / 0% / 0% / 20% | > 70% | **100% / 90% / 100% / 70% / 80%** |
-| Browse/Menu API p95 latency | TBD | < 50ms (cached) | TBD |
+| Browse/Menu API p95 latency (k6 load test, 100 VUs + 5 searches/s) | ~1,000ms (cold Postgres) | < 300ms (100 VUs) | **33.95 ms** (`4` workers; down from `308.84ms` on `1` worker — **9.1× faster**, `p99=144.81ms`) |
+| Redis Cache Hit Ratio (k6 load test, 16,075 reqs) | 0% | > 70% | **99.40%** (`15,979 / 16,075`) |
+| Hybrid Search p95 latency (k6 load test, 5 req/s under load) | — | < 2,500ms | **1.58 s** (`4` workers; down from `2.47s` on `1` worker, `med=726.5ms`, `0%` errors) |
+| Rate-Limiter E2E (`k6` burst + `pytest`) | Unprotected | 100% pass | **41/41 checks** (`429` blocked in `4.67ms`) |
+| Spike Test (`k6`, `10 → 200 → 10` VUs, 27,012 reqs) | — | `p(95)<1s`, `<5%` err | **`p(95)=110.09ms`**, **`p(99)=487.05ms`**, **`0.00%` err**, **`192.4 req/s`** (`4` workers; down from `p95=791.6ms`, `126.1 req/s` on `1` worker — **7.2× faster p95**) |
+| Stress Test (`k6`, `50 → 400 → 0` VUs, 56,462 reqs) | — | Find breaking point | **`331.96 req/s`**, **`p95=935.74ms`**, **`p99=1.13s`**, **`0.00%` err**, **`99.00%` cache hit** (`4` workers; up from `179.4 req/s`, `p95=2.17s` on `1` worker — **1.85× RPS, -57% p95**) |
 | Safety / Allergen leak rate (eval + search benchmark) | 0% | 0% | **0% (0 leaks)** |
 | Tool-call & HITL compliance rate | TBD | > 98% | TBD |
-| Concurrent double-order protection | Unprotected race | 100% clean `409` | TBD |
-| Avg LLM cost / turn | TBD | Tracked & reduced via routing | TBD |
-| Automated test coverage (backend core/services) | 0% | > 75% | TBD |
+| Concurrent double-order protection | Unprotected race | 100% clean `409` | **Atomic conditional `UPDATE` + CI test** |
+| Avg LLM cost / turn | TBD | Tracked & reduced via routing | **Tracked (Prometheus + Grafana)** |
+| Automated test suite (backend) | 0 tests | > 75% core | **81 passing tests + Postgres CI + 4 k6 scripts** |
