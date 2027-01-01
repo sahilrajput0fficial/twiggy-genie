@@ -38,9 +38,6 @@ export function Header() {
             <NavLink to="/orders" className={navLinkClass}>
               Orders
             </NavLink>
-            <NavLink to="/telemetry" className={navLinkClass}>
-              Telemetry
-            </NavLink>
           </nav>
         </div>
 
@@ -125,13 +122,6 @@ export function Header() {
               className={navLinkClass}
             >
               Orders
-            </NavLink>
-            <NavLink
-              to="/telemetry"
-              onClick={() => setMobileMenuOpen(false)}
-              className={navLinkClass}
-            >
-              Telemetry
             </NavLink>
             <div className="my-1 border-t border-[var(--border)]" />
             {user ? (
