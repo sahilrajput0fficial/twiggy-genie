@@ -110,7 +110,7 @@ def get_summary_model(provider : str , fallback_model: Any) -> Any:
         )
     elif provider == "groq" and settings.groq_api_key and settings.summary_model:
         return ChatGroq(
-            model=settings.groq_summary_model,
+            model=settings.summary_model,
             api_key=settings.groq_api_key,
             temperature=0,
         )

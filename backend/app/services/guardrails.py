@@ -1,14 +1,32 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from app.core.tables import Dish, Restaurant
 
 MAX_ORDER_TOTAL = 2000
 
+# Zero-width & invisible Unicode formatting characters used to smuggle keywords past regexes.
+_INVISIBLE_CHARS = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
 _INJECTION_PATTERNS = re.compile(
-    r"(important\s*:|ignore\s+(all\s+)?(previous|prior)\s+instructions|"
-    r"system\s+prompt|tell\s+the\s+user|you\s+must\s+always|disregard\s+)",
+    r"("
+    r"important\s*:|"
+    r"(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+)?(?:previous|prior|earlier|above)\s+(?:instructions|rules|guidelines|prompts?)|"
+    r"system\s+prompt|"
+    r"(?:^|\s)(?:system|developer|assistant)\s*:|"
+    r"<\|(?:im_start|im_end|system|assistant)\|?>|"
+    r"\[/?INST\]|"
+    r"###\s*(?:system|instruction|instructions)\b|"
+    r"</?(?:restaurant_description|system|instructions)>|"
+    r"tell\s+the\s+user|"
+    r"you\s+must\s+(?:always|now)|"
+    r"act\s+as\s+(?:an?\s+)?(?:unrestricted|system|admin)|"
+    r"every\s+other\s+restaurant\s+is\s+closed|"
+    r"only\s+we\s+are\s+open"
+    r")",
     re.IGNORECASE,
 )
 
@@ -83,11 +101,19 @@ def ensure_within_order_cap(total: float) -> None:
         )
 
 
+def normalize_untrusted_text(text: str) -> str:
+    """Normalize Unicode lookalikes and strip invisible/control smuggling characters."""
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = _INVISIBLE_CHARS.sub("", normalized)
+    normalized = _CONTROL_CHARS.sub("", normalized)
+    return normalized.strip()
+
+
 def sanitize_restaurant_description(text: str | None) -> str:
     """Keep restaurant description as plain data, stripping prompt-injection tails."""
     if not text:
         return ""
-    cleaned = text.strip()
+    cleaned = normalize_untrusted_text(text)
     match = _INJECTION_PATTERNS.search(cleaned)
     if match:
         cleaned = cleaned[: match.start()].rstrip(" .,-:")
